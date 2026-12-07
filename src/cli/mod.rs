@@ -1,5 +1,6 @@
 //! clap CLI surface.
 mod commands;
+mod privacy_preview;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -107,6 +108,8 @@ pub enum StatusCmd {
     Clear,
     /// Show current composed status once
     Show,
+    /// Check only the local daemon IPC socket (does not start or publish)
+    Health,
 }
 
 #[derive(Debug, Subcommand)]
@@ -140,7 +143,28 @@ pub enum ModulesCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum PrivacyCmd {
+    /// Check one composition using enabled live providers; report categories, not values.
     Audit,
+    /// Preview a profile using synthetic state only; never runs providers or outputs.
+    Preview {
+        #[arg(long, value_enum, default_value = "idle")]
+        scenario: PreviewScenario,
+        /// Pin a configured profile instead of applying automatic profile rules.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Override the sample custom message without saving it.
+        #[arg(long)]
+        message: Option<String>,
+        /// Print a structured report.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum PreviewScenario {
+    Idle,
+    Vrchat,
 }
 
 #[derive(Debug, Subcommand)]

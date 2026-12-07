@@ -4,7 +4,7 @@ use crate::daemon::{self, Daemon};
 use crate::diagnostics::{print_doctor, run_doctor};
 use crate::outputs::VrchatOscOutput;
 use crate::providers::{ProviderHub, State};
-use crate::util::{config_path, detect_vrchat, find_discord_ipc_sockets, ipc_socket_path};
+use crate::util::{config_path, detect_vrchat, find_discord_ipc_sockets};
 use anyhow::{bail, Context, Result};
 use std::fs;
 
@@ -16,6 +16,11 @@ pub fn run(cli: Cli) -> Result<()> {
     rt.block_on(async move { run_async(cli).await })
 }
 
+fn local_ipc_socket() -> Result<Option<std::path::PathBuf>> {
+    let ipc = load_or_default()?.ipc;
+    Ok(ipc.enabled.then(|| crate::ipc::socket_path(&ipc)))
+}
+
 async fn run_async(cli: Cli) -> Result<()> {
     match cli.cmd {
         Commands::Run { stdout } | Commands::Daemon { stdout } => {
@@ -25,8 +30,7 @@ async fn run_async(cli: Cli) -> Result<()> {
         Commands::Status { action } => match action {
             StatusCmd::Set { message } => {
                 let msg = message.join(" ");
-                let path = ipc_socket_path();
-                if path.exists() {
+                if let Some(path) = local_ipc_socket()?.filter(|path| path.exists()) {
                     let resp = crate::ipc::send_ipc(&path, &format!("status {msg}")).await?;
                     println!("{resp}");
                 } else {
@@ -38,8 +42,7 @@ async fn run_async(cli: Cli) -> Result<()> {
                 Ok(())
             }
             StatusCmd::Clear => {
-                let path = ipc_socket_path();
-                if path.exists() {
+                if let Some(path) = local_ipc_socket()?.filter(|path| path.exists()) {
                     let resp = crate::ipc::send_ipc(&path, "clear").await?;
                     println!("{resp}");
                 }
@@ -49,6 +52,22 @@ async fn run_async(cli: Cli) -> Result<()> {
                     fs::remove_file(&f).ok();
                 }
                 println!("cleared");
+                Ok(())
+            }
+            StatusCmd::Health => {
+                let running = if let Some(path) = local_ipc_socket()? {
+                    matches!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_millis(750),
+                            crate::ipc::send_ipc(&path, "ping"),
+                        )
+                        .await,
+                        Ok(Ok(ref pong)) if pong == "ok"
+                    )
+                } else {
+                    false
+                };
+                println!("{}", if running { "running" } else { "unavailable" });
                 Ok(())
             }
             StatusCmd::Show => {
@@ -118,6 +137,14 @@ async fn run_async(cli: Cli) -> Result<()> {
         Commands::Disable { module } => set_module(&module, false),
         Commands::Privacy { action } => match action {
             PrivacyCmd::Audit => privacy_audit().await,
+            PrivacyCmd::Preview {
+                scenario,
+                profile,
+                message,
+                json,
+            } => {
+                super::privacy_preview::print(&load_or_default()?, scenario, profile, message, json)
+            }
         },
         Commands::Tui => {
             // Minimal first-pass Overview (not full Ratatui app)
@@ -196,7 +223,7 @@ async fn run_async(cli: Cli) -> Result<()> {
             }
         },
         Commands::Ipc { message } => {
-            let path = ipc_socket_path();
+            let path = local_ipc_socket()?.context("IPC is disabled in config")?;
             let resp = crate::ipc::send_ipc(&path, &message).await?;
             println!("{resp}");
             Ok(())
@@ -327,33 +354,41 @@ fn set_module(module: &str, enable: bool) -> Result<()> {
 async fn privacy_audit() -> Result<()> {
     let cfg = load_or_default()?;
     let text = daemon::preview_once(&cfg).await?;
-    println!("composed: {text}");
+    println!("Chatbox audit: composition and matched values withheld.");
     println!("privacy.hide_hostname = {}", cfg.privacy.hide_hostname);
     println!("privacy.hide_username = {}", cfg.privacy.hide_username);
     println!("privacy.hide_ip = {}", cfg.privacy.hide_ip);
     println!("privacy.hide_ssid = {}", cfg.privacy.hide_ssid);
     let mut issues = Vec::new();
-    if let Ok(u) = std::env::var("USER") {
-        if !u.is_empty() && text.contains(&u) {
-            issues.push(format!("username '{u}' appears in output"));
+    if let Ok(username) = std::env::var("USER") {
+        if !username.is_empty() && text.contains(&username) {
+            issues.push("username appears in composition");
         }
     }
-    if let Ok(h) = hostname::get() {
-        let hs = h.to_string_lossy();
-        if cfg.privacy.hide_hostname && text.contains(hs.as_ref()) {
-            issues.push(format!("hostname '{hs}' appears in output"));
+    if let Ok(hostname) = hostname::get() {
+        let name = hostname.to_string_lossy();
+        if !name.is_empty() && text.contains(name.as_ref()) {
+            issues.push("hostname appears in composition");
         }
     }
-    let re = regex::Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap();
+    let re = regex::Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").expect("constant IPv4 pattern");
     if re.is_match(&text) {
-        issues.push("IPv4-like token appears in output".into());
+        issues.push("IPv4-like token appears in composition");
+    }
+    if cfg
+        .privacy
+        .redact_custom_patterns
+        .iter()
+        .any(|pattern| !pattern.is_empty() && text.contains(pattern))
+    {
+        issues.push("configured private literal appears in composition");
     }
     if issues.is_empty() {
-        println!("audit: clean");
+        println!("audit: no recognized markers (not a complete privacy check)");
     } else {
         println!("audit: issues");
-        for i in issues {
-            println!("  - {i}");
+        for issue in issues {
+            println!("  - {issue}");
         }
     }
     Ok(())

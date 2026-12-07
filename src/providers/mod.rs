@@ -39,7 +39,7 @@ pub struct State {
     /// MPRIS `mpris:artUrl` (https / http / file).
     pub art_url: Option<String>,
     pub music_playing: bool,
-    /// Focused window class (Hyprland / X11), e.g. `firefox`, `steam`.
+    /// Focused window app ID or class (niri / Hyprland / X11), e.g. `firefox`, `steam`.
     pub focused_app: Option<String>,
     pub focused_title: Option<String>,
     /// Local time string (timezone from config).
@@ -62,6 +62,20 @@ pub struct State {
 }
 
 impl State {
+    pub(crate) fn resolve_active_profile(&mut self, cfg: &Config) {
+        if cfg.auto_profile.enabled {
+            if self.vrchat_running {
+                self.active_profile = cfg.auto_profile.on_vrchat.clone();
+            } else if self.active_profile == cfg.auto_profile.on_vrchat
+                || self.active_profile.is_empty()
+            {
+                self.active_profile = cfg.auto_profile.on_idle.clone();
+            }
+        } else if self.active_profile.is_empty() {
+            self.active_profile = cfg.general.active_profile.clone();
+        }
+    }
+
     pub fn music_display(&self, cfg: &Config) -> String {
         if !cfg.music.enabled {
             return String::new();
@@ -182,19 +196,7 @@ impl ProviderHub {
             }
         }
 
-        // Auto profile switch
-        if cfg.auto_profile.enabled {
-            if state.vrchat_running {
-                state.active_profile = cfg.auto_profile.on_vrchat.clone();
-            } else if state.active_profile == cfg.auto_profile.on_vrchat
-                || state.active_profile.is_empty()
-            {
-                state.active_profile = cfg.auto_profile.on_idle.clone();
-            }
-        } else if state.active_profile.is_empty() {
-            state.active_profile = cfg.general.active_profile.clone();
-        }
-
+        state.resolve_active_profile(cfg);
         state.last_tick = Some(SystemTime::now());
     }
 }

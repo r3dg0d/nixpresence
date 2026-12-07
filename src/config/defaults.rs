@@ -18,6 +18,8 @@ hide_hostname = true
 hide_username = true
 hide_ip = true
 hide_ssid = true
+# Opt in to suppress Discord image URLs/keys and tooltips, not details/state.
+hide_discord_assets = false
 redact_custom_patterns = []
 
 [rotation]

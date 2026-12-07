@@ -190,7 +190,7 @@ mod privacy_tests {
             ..State::default()
         };
         // hostname token returns empty when hidden
-        let rendered = render_template("host={hostname}", &st, &cfg);
+        let rendered = render_template("host={hostname}", &st, &cfg, None);
         assert_eq!(rendered, "host=");
         let mut c = Compositor::new();
         let out = c.compose(&cfg, &st);

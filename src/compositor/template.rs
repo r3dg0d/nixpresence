@@ -3,7 +3,12 @@ use crate::config::Config;
 use crate::providers::State;
 use crate::util::truncate_graphemes;
 
-pub fn render_template(template: &str, state: &State, cfg: &Config) -> String {
+pub fn render_template(
+    template: &str,
+    state: &State,
+    cfg: &Config,
+    username: Option<&str>,
+) -> String {
     let mut out = String::with_capacity(template.len());
     let chars: Vec<char> = template.chars().collect();
     let mut i = 0;
@@ -15,14 +20,14 @@ pub fn render_template(template: &str, state: &State, cfg: &Config) -> String {
                     // optional section {?key: content} — show content if key non-empty
                     if let Some((key, content)) = rest.split_once(':') {
                         let key = key.trim();
-                        let val = lookup(key, state, cfg);
+                        let val = lookup(key, state, cfg, username);
                         if !val.is_empty() {
-                            out.push_str(&render_template(content, state, cfg));
+                            out.push_str(&render_template(content, state, cfg, username));
                         }
                     }
                 } else {
                     let key = inner.trim();
-                    out.push_str(&lookup(key, state, cfg));
+                    out.push_str(&lookup(key, state, cfg, username));
                 }
                 i = end + 1;
                 continue;
@@ -51,7 +56,7 @@ fn find_closing(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
-fn lookup(key: &str, state: &State, cfg: &Config) -> String {
+fn lookup(key: &str, state: &State, cfg: &Config, username: Option<&str>) -> String {
     let music = state.music_display(cfg);
     match key {
         "os" => state.os_pretty.clone().unwrap_or_default(),
@@ -107,11 +112,16 @@ fn lookup(key: &str, state: &State, cfg: &Config) -> String {
         other => {
             // filters: token|truncate:N
             if let Some((base, filt)) = other.split_once('|') {
-                let mut val = lookup(base, state, cfg);
+                // Redact the complete token before truncation or case changes.
+                // The compositor still checks the assembled string afterward.
+                let mut val =
+                    super::apply_privacy(&lookup(base, state, cfg, username), cfg, state, username);
                 for f in filt.split('|') {
                     if let Some(n) = f.strip_prefix("truncate:") {
                         if let Ok(max) = n.parse::<usize>() {
-                            val = truncate_graphemes(&val, max, &cfg.general.ellipsis);
+                            let ellipsis =
+                                super::apply_privacy(&cfg.general.ellipsis, cfg, state, username);
+                            val = truncate_graphemes(&val, max, &ellipsis);
                         }
                     } else if f == "upper" {
                         val = val.to_uppercase();
@@ -142,14 +152,35 @@ mod tests {
             title: Some("B".into()),
             ..State::default()
         };
-        assert_eq!(render_template("{os}", &st, &cfg), "NixOS");
+        assert_eq!(render_template("{os}", &st, &cfg, None), "NixOS");
         assert_eq!(
-            render_template("x{?music: 🎵 {music}}y", &st, &cfg),
+            render_template("x{?music: 🎵 {music}}y", &st, &cfg, None),
             "x 🎵 A - By"
         );
         st.artist = None;
         st.title = None;
-        assert_eq!(render_template("x{?music: 🎵 {music}}y", &st, &cfg), "xy");
+        assert_eq!(
+            render_template("x{?music: 🎵 {music}}y", &st, &cfg, None),
+            "xy"
+        );
+    }
+
+    #[test]
+    fn filtered_token_is_redacted_before_truncation_or_case_changes() {
+        let mut cfg = Config::default();
+        cfg.privacy.redact_custom_patterns = vec!["private-literal".into()];
+        let state = State {
+            custom_override: Some("private-literal fixture-user 203.0.113.9".into()),
+            ..State::default()
+        };
+        assert_eq!(
+            render_template("{custom|truncate:5}", &state, &cfg, Some("fixture-user")),
+            "[red…"
+        );
+        assert_eq!(
+            render_template("{custom|upper}", &state, &cfg, Some("fixture-user")),
+            "[REDACTED] [USER] [IP]"
+        );
     }
 
     #[test]
@@ -159,7 +190,7 @@ mod tests {
             custom_override: Some("abcdefghijklmnop".into()),
             ..State::default()
         };
-        let out = render_template("{custom|truncate:6}", &st, &cfg);
+        let out = render_template("{custom|truncate:6}", &st, &cfg, None);
         assert_eq!(crate::util::grapheme_len(&out), 6);
     }
 }

@@ -1,0 +1,7 @@
+singleton PresenceState 1.0 PresenceState.qml
+PresenceCard 1.0 PresenceCard.qml
+StatusPill 1.0 StatusPill.qml
+LocalCommandAction 1.0 LocalCommandAction.qml
+singleton PresencePreviewState 1.0 PresencePreviewState.qml
+PresencePreviewWindow 1.0 PresencePreviewWindow.qml
+PresencePreviewService 1.0 PresencePreviewService.qml
