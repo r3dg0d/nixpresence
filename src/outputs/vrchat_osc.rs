@@ -96,6 +96,9 @@ impl VrchatOscOutput {
     }
 
     pub fn clear(&mut self, cfg: &Config) -> Result<()> {
+        if !cfg.osc.enabled {
+            return Ok(());
+        }
         let bytes = Self::build_packet("", false)?;
         let addr = format!("{}:{}", cfg.osc.host, cfg.osc.port);
         match self.ensure_socket() {
@@ -132,6 +135,24 @@ mod tests {
             }
             _ => panic!("expected message"),
         }
+    }
+
+    #[test]
+    fn disabled_osc_does_not_open_a_socket_when_clearing() {
+        let mut cfg = Config::default();
+        cfg.osc.enabled = false;
+        let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        cfg.osc.host = "127.0.0.1".into();
+        cfg.osc.port = listener.local_addr().unwrap().port();
+        let mut out = VrchatOscOutput::new();
+        out.clear(&cfg).unwrap();
+        assert!(out.socket.is_none());
+        assert!(out.last_sent.is_none());
+        assert_eq!(
+            listener.recv(&mut [0; 1024]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

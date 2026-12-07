@@ -28,6 +28,11 @@ rustPlatform.buildRustPackage {
   buildInputs = [ dbus ];
   # NVML is dlopen'd at runtime from /run/opengl-driver/lib on NixOS.
   doCheck = true;
+  postInstall = ''
+    widgetDir="$out/share/nixpresence/widgets/nixpresence"
+    mkdir -p "$widgetDir"
+    cp -R packaging/inir/widget/. "$widgetDir/"
+  '';
   meta = {
     description = "NixOS VRChat chatbox + Discord presence daemon";
     license = lib.licenses.mit;

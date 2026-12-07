@@ -7,6 +7,7 @@
 //! (Discord's CDN generally cannot fetch loopback).
 //! Upload keys in Developer Portal → Rich Presence → Art Assets for the
 //! application id in `[discord].application_id`.
+use crate::compositor::apply_privacy;
 use crate::config::load::effective_discord_app_id;
 use crate::config::{Config, DiscordMusicMode};
 use crate::providers::State;
@@ -114,28 +115,17 @@ impl DiscordOutput {
             _ => {}
         }
 
-        let details = render_simple(&cfg.discord.details_template, state, composed, cfg);
-        let state_s = render_simple(&cfg.discord.state_template, state, composed, cfg);
-
-        let (details, state_s) = if defer_music_rp {
-            let d = if looks_like_music(&details, state) {
-                composed_without_music(composed, state).unwrap_or_else(|| state.custom_text(cfg))
-            } else {
-                details
-            };
-            let s = if looks_like_music(&state_s, state) {
-                String::new()
-            } else {
-                state_s
-            };
-            (d, s)
-        } else {
-            (details, state_s)
-        };
-
-        let large = resolve_large_asset(cfg);
-        let large_text = cfg.discord.assets.large_text.trim().to_string();
-        let (small, small_text) = resolve_small_asset(cfg, state, prefer, defer_music_rp);
+        let [large, small, small_text] =
+            resolve_presence_assets(cfg, state, prefer, defer_music_rp);
+        let username = std::env::var("USER").ok();
+        let [details, state_s, large_text, small_text] = render_presence_text(
+            cfg,
+            state,
+            composed,
+            &small_text,
+            defer_music_rp,
+            username.as_deref(),
+        );
 
         if details == self.last_details
             && state_s == self.last_state
@@ -151,30 +141,7 @@ impl DiscordOutput {
             return Ok(());
         };
 
-        let mut act = activity::Activity::new();
-        if !details.is_empty() {
-            act = act.details(&details);
-        }
-        if !state_s.is_empty() {
-            act = act.state(&state_s);
-        }
-
-        if !large.is_empty() || !small.is_empty() {
-            let mut assets = activity::Assets::new();
-            if !large.is_empty() {
-                assets = assets.large_image(&large);
-            }
-            if !large_text.is_empty() {
-                assets = assets.large_text(&large_text);
-            }
-            if !small.is_empty() {
-                assets = assets.small_image(&small);
-            }
-            if !small_text.is_empty() {
-                assets = assets.small_text(&small_text);
-            }
-            act = act.assets(assets);
-        }
+        let act = build_activity([&details, &state_s, &large, &large_text, &small, &small_text]);
 
         match client.set_activity(act) {
             Ok(()) => {
@@ -183,7 +150,6 @@ impl DiscordOutput {
                     state = %state_s,
                     large_image = %large,
                     small_image = %small,
-                    focused = ?state.focused_app,
                     "Discord presence published"
                 );
                 self.last_details = details;
@@ -253,6 +219,51 @@ pub(crate) fn clear_presence_if_deferring<P: PresenceClear>(
         p.clear_presence();
     }
     true
+}
+
+fn build_activity<'a>(
+    [details, state_s, large, large_text, small, small_text]: [&'a str; 6],
+) -> activity::Activity<'a> {
+    let mut act = activity::Activity::new();
+    if !details.is_empty() {
+        act = act.details(details);
+    }
+    if !state_s.is_empty() {
+        act = act.state(state_s);
+    }
+
+    if !large.is_empty() || !small.is_empty() {
+        let mut assets = activity::Assets::new();
+        if !large.is_empty() {
+            assets = assets.large_image(large);
+        }
+        if !large_text.is_empty() {
+            assets = assets.large_text(large_text);
+        }
+        if !small.is_empty() {
+            assets = assets.small_image(small);
+        }
+        if !small_text.is_empty() {
+            assets = assets.small_text(small_text);
+        }
+        act = act.assets(assets);
+    }
+    act
+}
+
+// Keep asset resolution behind the privacy gate. In particular an opt-out
+// must not inspect desktop icon files or normalize provider URLs first.
+fn resolve_presence_assets(
+    cfg: &Config,
+    state: &State,
+    prefer: bool,
+    defer_music_rp: bool,
+) -> [String; 3] {
+    if cfg.privacy.hide_discord_assets {
+        return Default::default();
+    }
+    let (small, small_text) = resolve_small_asset(cfg, state, prefer, defer_music_rp);
+    [resolve_large_asset(cfg), small, small_text]
 }
 
 /// Large image: configured HTTPS URL (preferred) or portal asset key.
@@ -337,8 +348,6 @@ fn resolve_small_asset(
                         .filter(|t| !t.is_empty())
                         .unwrap_or_else(|| class.to_string())
                 });
-            // Truncate tooltip (Discord ~128)
-            let text = truncate_tooltip(&text);
             return (key, text);
         }
     }
@@ -763,10 +772,50 @@ fn render_simple(tmpl: &str, state: &State, composed: &str, cfg: &Config) -> Str
     s = s.replace("{music}", &state.music_display(cfg));
     s = s.replace("{composed}", composed);
     s = s.replace("{profile}", &state.active_profile);
-    if s.chars().count() > 128 {
-        s = s.chars().take(125).collect::<String>() + "…";
-    }
     s
+}
+
+fn render_presence_text(
+    cfg: &Config,
+    state: &State,
+    composed: &str,
+    small_text: &str,
+    defer_music_rp: bool,
+    username: Option<&str>,
+) -> [String; 4] {
+    let mut details = render_simple(&cfg.discord.details_template, state, composed, cfg);
+    let mut state_text = render_simple(&cfg.discord.state_template, state, composed, cfg);
+    if defer_music_rp {
+        if looks_like_music(&details, state) {
+            details =
+                composed_without_music(composed, state).unwrap_or_else(|| state.custom_text(cfg));
+        }
+        if looks_like_music(&state_text, state) {
+            state_text.clear();
+        }
+    }
+    // Apply the same lexical rules to complete outbound display text, including
+    // fallback fields. Only then size them; truncation can hide the match.
+    let (large_tooltip, small_tooltip) = if cfg.privacy.hide_discord_assets {
+        ("", "")
+    } else {
+        (cfg.discord.assets.large_text.trim(), small_text)
+    };
+    [
+        details.as_str(),
+        state_text.as_str(),
+        large_tooltip,
+        small_tooltip,
+    ]
+    .map(|text| truncate_tooltip(&apply_privacy(text, cfg, state, username)))
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_presence_assets(cfg: &Config, state: &State) -> [String; 4] {
+    let [large, small, raw_tooltip] = resolve_presence_assets(cfg, state, false, false);
+    let [_, _, large_tooltip, small_tooltip] =
+        render_presence_text(cfg, state, "", &raw_tooltip, false, None);
+    [large, small, large_tooltip, small_tooltip]
 }
 
 fn looks_like_music(text: &str, state: &State) -> bool {
@@ -824,6 +873,115 @@ mod tests {
             },
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn privacy_opt_in_omits_asset_overrides_urls_and_tooltips_but_preserves_body() {
+        let mut cfg = cfg_with_assets();
+        assert!(!cfg.privacy.hide_discord_assets);
+        cfg.discord.details_template = "visible fixture details".into();
+        cfg.discord.state_template = "visible fixture state".into();
+        cfg.discord.assets.large_image = "https://example.invalid/private-large".into();
+        cfg.discord.assets.large_text = "private large label".into();
+        cfg.discord.assets.small_text = Some("private small label".into());
+        let state = State {
+            art_url: Some("https://example.invalid/private-cover".into()),
+            ..State::default()
+        };
+
+        for override_url in [None, Some("https://example.invalid/explicit-small".into())] {
+            cfg.discord.assets.small_image = override_url;
+            cfg.privacy.hide_discord_assets = false;
+            let [large, small, raw_small_tooltip] =
+                resolve_presence_assets(&cfg, &state, false, false);
+            assert!(large.ends_with("/private-large"));
+            assert!(
+                small.ends_with(if cfg.discord.assets.small_image.is_some() {
+                    "/explicit-small"
+                } else {
+                    "/private-cover"
+                })
+            );
+            assert_eq!(raw_small_tooltip, "private small label");
+
+            cfg.privacy.hide_discord_assets = true;
+            assert_eq!(
+                resolve_presence_assets(&cfg, &state, false, false),
+                ["", "", ""]
+            );
+            let fields = render_presence_text(&cfg, &state, "", &raw_small_tooltip, false, None);
+            assert_eq!(
+                fields,
+                ["visible fixture details", "visible fixture state", "", ""]
+            );
+            let [large, small, _] = resolve_presence_assets(&cfg, &state, false, false);
+            let [details, status, large_tooltip, small_tooltip] = fields;
+            let activity = build_activity([
+                &details,
+                &status,
+                &large,
+                &large_tooltip,
+                &small,
+                &small_tooltip,
+            ]);
+            assert_eq!(
+                serde_json::to_value(activity).unwrap(),
+                serde_json::json!({"details": "visible fixture details", "state": "visible fixture state"})
+            );
+        }
+    }
+
+    #[test]
+    fn privacy_asset_opt_in_is_backward_compatible_toml() {
+        let old: crate::config::PrivacyConfig = toml::from_str("hide_ip = true").unwrap();
+        let new: crate::config::PrivacyConfig =
+            toml::from_str("hide_discord_assets = true").unwrap();
+        assert!(!old.hide_discord_assets);
+        assert!(new.hide_discord_assets);
+    }
+
+    #[test]
+    fn privacy_redacts_all_discord_display_fields_before_sizing() {
+        let mut cfg = cfg_with_assets();
+        cfg.discord.details_template = "{custom}".into();
+        cfg.discord.state_template = "{music}".into();
+        cfg.discord.assets.large_text = "fixture-host / fixture-user / PRIVATE-LITERAL".into();
+        cfg.privacy.redact_custom_patterns = vec!["PRIVATE-LITERAL".into()];
+        let state = State {
+            hostname: Some("fixture-host".into()),
+            custom_override: Some("x".repeat(120) + "PRIVATE-LITERAL"),
+            title: Some("203.0.113.9 PRIVATE-LITERAL".into()),
+            ..State::default()
+        };
+        let [details, status, large, small] = render_presence_text(
+            &cfg,
+            &state,
+            "",
+            "fixture-user PRIVATE-LITERAL",
+            false,
+            Some("fixture-user"),
+        );
+        assert!(!details.contains("PRIVA"));
+        assert_eq!(details, "x".repeat(120) + "[reda…");
+        assert!(status.contains("[ip] [redacted]"));
+        assert_eq!(large, "[host] / [user] / [redacted]");
+        assert_eq!(small, "[user] [redacted]");
+    }
+
+    #[test]
+    fn privacy_redacts_discord_coexist_fallback() {
+        let mut cfg = cfg_with_assets();
+        cfg.discord.details_template = "{music}".into();
+        cfg.discord.state_template = "{music}".into();
+        cfg.privacy.redact_custom_patterns = vec!["PRIVATE-LITERAL".into()];
+        let state = State {
+            title: Some("fixture track".into()),
+            custom_override: Some("PRIVATE-LITERAL".into()),
+            ..State::default()
+        };
+        let [details, status, _, _] = render_presence_text(&cfg, &state, "", "", true, None);
+        assert_eq!(details, "[redacted]");
+        assert!(status.is_empty());
     }
 
     #[test]

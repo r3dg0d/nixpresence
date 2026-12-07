@@ -7,6 +7,7 @@ use crate::providers::{ProviderHub, State};
 use anyhow::Result;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{mpsc, RwLock};
 use tracing::{info, warn};
 
@@ -37,24 +38,22 @@ impl Daemon {
         let stdout = StdoutOutput::new(self.stdout);
 
         let (tx, mut rx) = mpsc::channel::<IpcCommand>(32);
-        let ipc_state = self.state.clone();
-        let ipc_path = self
-            .cfg
-            .ipc
-            .socket
-            .clone()
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(crate::util::ipc_socket_path);
-
-        if self.cfg.ipc.enabled {
-            let server = IpcServer::new(ipc_path.clone(), tx);
-            tokio::spawn(async move {
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let ipc_task = if self.cfg.ipc.enabled {
+            let ipc_path = crate::ipc::socket_path(&self.cfg.ipc);
+            // Fail before starting outputs if we cannot own our configured
+            // control socket. Another daemon may already be publishing.
+            let server = IpcServer::bind(ipc_path.clone(), tx)?;
+            info!(path = %ipc_path.display(), "IPC listening");
+            Some(tokio::spawn(async move {
                 if let Err(e) = server.serve().await {
                     warn!("IPC server ended: {e}");
                 }
-            });
-            info!(path = %ipc_path.display(), "IPC listening");
-        }
+            }))
+        } else {
+            None
+        };
 
         // Initial Discord connect (best-effort)
         if self.cfg.discord.enabled {
@@ -71,7 +70,7 @@ impl Daemon {
         );
 
         let mut interval = tokio::time::interval(tick);
-        loop {
+        let clear_outputs = loop {
             tokio::select! {
                 _ = interval.tick() => {
                     {
@@ -87,7 +86,7 @@ impl Daemon {
                         }
                     }
                 }
-                cmd = rx.recv() => {
+                cmd = rx.recv(), if self.cfg.ipc.enabled => {
                     match cmd {
                         Some(IpcCommand::SetStatus(msg)) => {
                             let mut st = self.state.write().await;
@@ -103,23 +102,30 @@ impl Daemon {
                         }
                         Some(IpcCommand::Shutdown) => {
                             info!("IPC shutdown");
-                            let _ = osc.clear(&self.cfg);
-                            discord.clear();
-                            break;
+                            break true;
                         }
                         Some(IpcCommand::Ping) => {}
-                        None => break,
+                        None => break false,
                     }
                 }
-                _ = tokio::signal::ctrl_c() => {
+                _ = interrupt.recv() => {
                     info!("SIGINT");
-                    let _ = osc.clear(&self.cfg);
-                    discord.clear();
-                    break;
+                    break true;
+                }
+                _ = terminate.recv() => {
+                    info!("SIGTERM");
+                    break false;
                 }
             }
+        };
+        if clear_outputs {
+            let _ = osc.clear(&self.cfg);
+            discord.clear();
         }
-        let _ = ipc_state;
+        if let Some(task) = ipc_task {
+            task.abort();
+            let _ = task.await;
+        }
         Ok(())
     }
 }

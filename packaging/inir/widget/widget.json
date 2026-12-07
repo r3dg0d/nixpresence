@@ -1,0 +1,13 @@
+{
+  "name": "NixPresence",
+  "description": "Check the local daemon and optionally render a synthetic privacy preview.",
+  "version": "1.0.0",
+  "icon": "sensors",
+  "category": "system",
+  "main": "PresenceWidget.qml",
+  "service": "PresencePreviewService.qml",
+  "iris": { "main": "PresenceCard.qml", "slots": ["island.desktop"] },
+  "ii": { "main": "PresenceCard.qml", "slots": ["sidebar.left", "sidebar.right"] },
+  "waffle": { "main": "PresenceCard.qml" },
+  "defaultSize": { "width": 270, "height": 56 }
+}

@@ -164,6 +164,8 @@ pub struct PrivacyConfig {
     pub hide_username: bool,
     pub hide_ip: bool,
     pub hide_ssid: bool,
+    /// Omit Discord image keys, image URLs and tooltips from our activity.
+    pub hide_discord_assets: bool,
     pub redact_custom_patterns: Vec<String>,
 }
 
@@ -174,6 +176,7 @@ impl Default for PrivacyConfig {
             hide_username: true,
             hide_ip: true,
             hide_ssid: true,
+            hide_discord_assets: false,
             redact_custom_patterns: Vec::new(),
         }
     }

@@ -7,6 +7,7 @@ pub fn join_with_priority_drop(
     sep: &str,
     max: usize,
     ellipsis: &str,
+    prepare: impl Fn(&str) -> String,
 ) -> String {
     let mut segs: Vec<(u32, String)> = segments
         .iter()
@@ -15,7 +16,7 @@ pub fn join_with_priority_drop(
         .collect();
 
     loop {
-        let joined = join(&segs, sep);
+        let joined = prepare(&join(&segs, sep));
         if grapheme_len(&joined) <= max {
             return joined;
         }
@@ -55,7 +56,7 @@ mod tests {
             (90, "X".repeat(140)),
             (20, "MUSIC".into()),
         ];
-        let out = join_with_priority_drop(&segs, " | ", 144, "…");
+        let out = join_with_priority_drop(&segs, " | ", 144, "…", str::to_owned);
         assert!(out.contains("STATUS"));
         assert!(!out.contains(&"X".repeat(50)) || grapheme_len(&out) <= 144);
         assert!(grapheme_len(&out) <= 144);
